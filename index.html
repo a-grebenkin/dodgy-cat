@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Котик vs Собаки</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #1b1b2f; color: #fff;
+    font-family: Arial, sans-serif;
+    display: flex; align-items: center; justify-content: center;
+    overflow: hidden;
+    -webkit-user-select: none; user-select: none;
+    touch-action: manipulation;
+  }
+  canvas {
+    background: #87ceeb;
+    max-height: 100vh; max-width: 100vw;
+    border: 3px solid #fff; border-radius: 8px;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="400" height="600"></canvas>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+const GROUND = 40;
+
+let state = 'ready'; // ready | play | over
+let score = 0;
+let best = +localStorage.getItem('catBest') || 0;
+let frame = 0;
+
+const cat = { x: 90, y: H / 2, vy: 0, r: 16, spin: 0, spinT: 0 };
+const GRAVITY = 0.45;
+const FLAP = -7.5;
+
+const SPEED_BASE = 2.2;
+const SPEED_MAX_BONUS = 1.1;
+let speed = SPEED_BASE;
+const GAP = 170;
+const DOG_W = 64;
+const SPAWN_DIST = 230;
+const JUMP_DUR = 55;
+
+// --- Сложность: насыщающаяся экспонента ---
+const DIFF_TAU = 14;
+function diff() { return 1 - Math.exp(-score / DIFF_TAU); }
+function lerp(a, b, k) { return a + (b - a) * k; }
+
+const TRIGGER_EARLY = 380;
+const TRIGGER_LATE = 330;
+const BITE_CHANCE_MAX = 0.75;
+const BITE_FRACTION = 0.22;
+const BITE_WARN_FRAMES = 55 * 1.8;
+const BITE_SNAP_FRAMES = 7;
+const BITE_HOLD_FRAMES = 14;
+const BITE_RETURN_FRAMES = 24;
+const SPIN_FRAMES = 36;
+
+let pairs = [];
+let nextSpawnX = 0;
+let clouds = [{x: 50, y: 80, s: 1}, {x: 250, y: 140, s: 0.7}, {x: 350, y: 50, s: 0.9}];
+
+function reset() {
+  cat.y = H / 2; cat.vy = 0; cat.spin = 0; cat.spinT = 0;
+  pairs = []; score = 0; frame = 0; speed = SPEED_BASE;
+  nextSpawnX = W + 40;
+}
+
+function flap() {
+  if (state === 'ready') { state = 'play'; reset(); cat.vy = FLAP; }
+  else if (state === 'play') cat.vy = FLAP;
+  else if (state === 'over') { state = 'ready'; reset(); }
+}
+
+function currentTrigger() { return lerp(TRIGGER_EARLY, TRIGGER_LATE, diff()); }
+
+function spawnPair() {
+  const margin = 70;
+  const minC = margin + GAP / 2;
+  const maxC = H - GROUND - margin - GAP / 2;
+  const gapY = minC + Math.random() * (maxC - minC);
+
+  const d = diff();
+  const biteChance = Math.max(0, (d - 0.25) / 0.75) * BITE_CHANCE_MAX;
+  let biteTop = 0, biteBot = 0;
+  if (Math.random() < biteChance) {
+    const amp = GAP * BITE_FRACTION;
+    const m = Math.random();
+    if (m < 0.45) biteTop = amp;
+    else if (m < 0.9) biteBot = amp;
+    else { biteTop = amp * 0.6; biteBot = amp * 0.6; }
+  }
+
+  pairs.push({
+    x: W + 40, gapY, t: 0,
+    started: false, passed: false,
+    delayTop: Math.floor(Math.random() * 10),
+    delayBot: Math.floor(Math.random() * 10),
+    tTop: 0, tBot: 0,
+    biteTop, biteBot,
+    biteState: 'idle', // idle | warn | snap | hold | return | done
+    biteT: 0,
+    biteK: 0,
+    windup: 0
+  });
+}
+
+function ease(p) { return 1 - Math.pow(1 - p, 2.2); }
+
+function bottomReach(pr) {
+  const startY = H + 60;
+  const endY = pr.gapY + GAP / 2
+    - pr.biteBot * pr.biteK + pr.biteBot * 0.25 * pr.windup;
+  return startY + (endY - startY) * ease(Math.min(1, pr.tBot / JUMP_DUR));
+}
+function topReach(pr) {
+  const startY = -60;
+  const endY = pr.gapY - GAP / 2
+    + pr.biteTop * pr.biteK - pr.biteTop * 0.25 * pr.windup;
+  return startY + (endY - startY) * ease(Math.min(1, pr.tTop / JUMP_DUR));
+}
+
+const BITE_LEAD = BITE_WARN_FRAMES + BITE_SNAP_FRAMES;
+
+function updateBite(pr) {
+  if (!(pr.biteTop || pr.biteBot)) return;
+  const framesToCat = (pr.x - cat.x) / speed;
+
+  switch (pr.biteState) {
+    case 'idle':
+      if (framesToCat <= BITE_LEAD + 20) {
+        pr.biteState = 'warn'; pr.biteT = 0;
+      }
+      break;
+    case 'warn':
+      pr.biteT++;
+      pr.windup = Math.min(1, pr.biteT / (BITE_WARN_FRAMES * 0.8));
+      if ((framesToCat <= BITE_SNAP_FRAMES + 8 && pr.biteT >= 30) ||
+          pr.biteT >= BITE_WARN_FRAMES + 25) {
+        pr.biteState = 'snap'; pr.biteT = 0;
+      }
+      break;
+    case 'snap':
+      pr.biteT++;
+      pr.biteK = Math.min(1, pr.biteT / BITE_SNAP_FRAMES);
+      pr.windup = 1 - pr.biteK;
+      if (pr.biteT >= BITE_SNAP_FRAMES) { pr.biteState = 'hold'; pr.biteT = 0; }
+      break;
+    case 'hold':
+      pr.biteT++;
+      if (pr.biteT >= BITE_HOLD_FRAMES) { pr.biteState = 'return'; pr.biteT = 0; }
+      break;
+    case 'return':
+      pr.biteT++;
+      pr.biteK = Math.max(0, 1 - pr.biteT / BITE_RETURN_FRAMES);
+      if (pr.biteT >= BITE_RETURN_FRAMES) { pr.biteState = 'done'; pr.biteK = 0; }
+      break;
+  }
+}
+
+function update() {
+  frame++;
+  clouds.forEach(c => { c.x -= 0.2 * c.s; if (c.x < -50) c.x = W + 50; });
+  if (state !== 'play') return;
+
+  speed = SPEED_BASE + SPEED_MAX_BONUS * diff();
+
+  cat.vy += GRAVITY; cat.y += cat.vy;
+  if (cat.y + cat.r > H - GROUND || cat.y - cat.r < 0) { die(); return; }
+
+  if (cat.spinT > 0) {
+    cat.spinT--;
+    cat.spin = (1 - cat.spinT / SPIN_FRAMES) * Math.PI * 2;
+    if (cat.spinT === 0) cat.spin = 0;
+  }
+
+  nextSpawnX -= speed;
+  if (nextSpawnX <= W + 40 - SPAWN_DIST) { spawnPair(); nextSpawnX = W + 40; }
+
+  const trig = currentTrigger();
+  for (const pr of pairs) {
+    pr.x -= speed;
+    const dist = pr.x - cat.x;
+
+    if (!pr.started && dist < trig) pr.started = true;
+    if (pr.started) {
+      pr.t++;
+      if (pr.t > pr.delayTop) pr.tTop++;
+      if (pr.t > pr.delayBot) pr.tBot++;
+      updateBite(pr);
+    }
+
+    const bY = bottomReach(pr), tY = topReach(pr);
+    if (hitDog(pr.x, bY, 'bottom') || hitDog(pr.x, tY, 'top')) { die(); return; }
+
+    if (!pr.passed && pr.x + DOG_W / 2 < cat.x - cat.r) {
+      pr.passed = true; score++;
+      if ((pr.biteTop || pr.biteBot) && pr.biteState !== 'idle') {
+        cat.spinT = SPIN_FRAMES;
+      }
+    }
+  }
+  pairs = pairs.filter(p => p.x > -DOG_W - 20);
+}
+
+function hitDog(x, reachY, kind) {
+  const hw = DOG_W / 2 - 6;
+  const headY = reachY + (kind === 'bottom' ? 14 : -14);
+  if (Math.hypot(cat.x - x, cat.y - headY) < 24 + cat.r - 4) return true;
+  if (Math.abs(cat.x - x) < hw + cat.r - 4) {
+    if (kind === 'bottom' && cat.y + cat.r - 4 > reachY + 10) return true;
+    if (kind === 'top' && cat.y - cat.r + 4 < reachY - 10) return true;
+  }
+  return false;
+}
+
+function die() {
+  state = 'over';
+  if (score > best) { best = score; localStorage.setItem('catBest', best); }
+}
+
+// --- Рисование ---
+function drawCloud(c) {
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.beginPath();
+  ctx.arc(c.x, c.y, 20 * c.s, 0, 7);
+  ctx.arc(c.x + 22 * c.s, c.y + 4, 16 * c.s, 0, 7);
+  ctx.arc(c.x - 22 * c.s, c.y + 4, 14 * c.s, 0, 7);
+  ctx.fill();
+}
+
+function drawCat() {
+  ctx.save();
+  ctx.translate(cat.x, cat.y);
+  ctx.rotate(Math.max(-0.5, Math.min(0.9, cat.vy * 0.07)) - cat.spin);
+  ctx.strokeStyle = '#f0a030'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-14, 4);
+  ctx.quadraticCurveTo(-30, -4 + Math.sin(frame * 0.3) * 6, -26, -16); ctx.stroke();
+  ctx.fillStyle = '#f5a742';
+  ctx.beginPath(); ctx.ellipse(0, 0, 18, 14, 0, 0, 7); ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(4, -10); ctx.lineTo(8, -24); ctx.lineTo(15, -10);
+  ctx.moveTo(-2, -10); ctx.lineTo(-6, -22); ctx.lineTo(-12, -9);
+  ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(8, -3, 4.5, 0, 7); ctx.fill();
+  ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(9.5, -3, 2.2, 0, 7); ctx.fill();
+  ctx.fillStyle = '#ff7a9a'; ctx.beginPath(); ctx.arc(15, 2, 2, 0, 7); ctx.fill();
+  ctx.strokeStyle = '#333'; ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(12, 4); ctx.lineTo(24, 2);
+  ctx.moveTo(12, 6); ctx.lineTo(24, 8); ctx.stroke();
+  ctx.strokeStyle = '#d98421'; ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(-6, -12); ctx.lineTo(-6, -5);
+  ctx.moveTo(-12, -9); ctx.lineTo(-12, -2); ctx.stroke();
+  ctx.restore();
+}
+
+function drawDogAt(x, reachY, kind, mouth, shake) {
+  ctx.save();
+  ctx.translate(x + shake, reachY);
+  if (kind === 'top') ctx.scale(1, -1);
+  const bodyLen = H;
+  ctx.fillStyle = '#8b5a2b';
+  ctx.fillRect(-DOG_W / 2 + 6, 10, DOG_W - 12, bodyLen);
+  ctx.fillStyle = '#6b4220';
+  ctx.beginPath(); ctx.ellipse(-DOG_W / 2 + 4, 30, 7, 12, 0.3, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(DOG_W / 2 - 4, 30, 7, 12, -0.3, 0, 7); ctx.fill();
+  ctx.fillStyle = '#a06a35';
+  ctx.beginPath(); ctx.arc(0, 8, 24, 0, 7); ctx.fill();
+  ctx.fillStyle = '#5c3a18';
+  ctx.beginPath(); ctx.ellipse(-19, 2, 7, 13, 0.4, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(19, 2, 7, 13, -0.4, 0, 7); ctx.fill();
+  ctx.fillStyle = '#d8b48a';
+  ctx.beginPath(); ctx.ellipse(0, 2, 12, 10, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#000';
+  ctx.beginPath(); ctx.arc(0, -4, 4, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.arc(-9, 6, 3, 0, 7); ctx.arc(9, 6, 3, 0, 7); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(-8, 5, 1, 0, 7); ctx.arc(10, 5, 1, 0, 7); ctx.fill();
+  ctx.fillStyle = '#c0392b';
+  ctx.beginPath(); ctx.ellipse(0, 12, 6 + mouth * 3, 4 + mouth * 5, 0, 0, 7); ctx.fill();
+  if (mouth > 0.3) {
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.moveTo(-5, 9); ctx.lineTo(-3, 14); ctx.lineTo(-1, 9);
+    ctx.moveTo(1, 9); ctx.lineTo(3, 14); ctx.lineTo(5, 9);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawGround() {
+  ctx.fillStyle = '#5aa02c'; ctx.fillRect(0, H - GROUND, W, GROUND);
+  ctx.fillStyle = '#3d7a1c'; ctx.fillRect(0, H - GROUND, W, 6);
+}
+
+function drawText(txt, y, size, color = '#fff') {
+  ctx.font = `bold ${size}px Arial`; ctx.textAlign = 'center';
+  ctx.lineWidth = 5; ctx.strokeStyle = '#000'; ctx.strokeText(txt, W / 2, y);
+  ctx.fillStyle = color; ctx.fillText(txt, W / 2, y);
+}
+
+function render() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#6ec6ff'); g.addColorStop(1, '#cdeeff');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  clouds.forEach(drawCloud);
+
+  for (const pr of pairs) {
+    if (!pr.started) continue;
+    const shake = pr.biteState === 'warn' ? Math.sin(frame * 1.8) * 1.6 * pr.windup : 0;
+    const mouth = Math.max(pr.windup, pr.biteK);
+    drawDogAt(pr.x, bottomReach(pr), 'bottom', pr.biteBot ? mouth : 0, pr.biteBot ? shake : 0);
+    drawDogAt(pr.x, topReach(pr), 'top', pr.biteTop ? mouth : 0, pr.biteTop ? shake : 0);
+  }
+  drawGround();
+  drawCat();
+
+  if (state === 'play') drawText(score, 70, 48);
+  if (state === 'ready') {
+    drawText('Котик vs Собаки', 200, 34);
+    drawText('Нажми пробел / тап', 260, 22);
+    drawText('Лучший: ' + best, 300, 20, '#ffe066');
+  }
+  if (state === 'over') {
+    drawText('Гав! Конец', 200, 38, '#ff6b6b');
+    drawText('Счёт: ' + score, 250, 26);
+    drawText('Лучший: ' + best, 285, 22, '#ffe066');
+    drawText('Нажми, чтобы заново', 330, 20);
+  }
+}
+
+function loop() { update(); render(); requestAnimationFrame(loop); }
+
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); flap(); }
+});
+canvas.addEventListener('pointerdown', e => { e.preventDefault(); flap(); });
+
+reset();
+loop();
+</script>
+</body>
+</html>
